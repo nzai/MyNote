@@ -55,6 +55,7 @@ go test ./internal/ui -run "TestOptions(PaintKeepsPreviousFrameVisibleUntilCompl
 5. 查看任务栏按钮，确认文本窗口显示同样的内容预览；图片窗口显示“（图片）宽 × 高”。
 6. 右键单击托盘图标，确认菜单按分隔线分为四组：“新建并粘贴”；“清空剪贴板”；“打开缓存文件夹 / 清空缓存”；“退出”。
 7. 关闭所有剪贴板窗口，确认托盘图标和进程仍在运行。
+8. 在任务管理器的「启动应用」里禁用 ClipNote，再回到 ClipNote 选项重新勾选“随 Windows 启动”并保存；确认任务管理器里 ClipNote 恢复为“已启用”，且 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 下的 `ClipNote` 值被清除。
 
 ## 文本捕获与窗口独立性
 

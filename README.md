@@ -121,6 +121,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 
 值名为 `ClipNote`。如果移动了 EXE，需要在新位置重新勾选并保存一次，自动启动路径才会更新。
 
+任务管理器或安全软件的启动项管理会给自启动条目附加一个「已禁用」标记（`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`）。在 ClipNote 里重新勾选并保存「随 Windows 启动」会一并清除该标记；判断是否已启用时也会兼容手工写入的无引号、大小写不同的路径。
+
 ### 快捷键
 
 | 快捷键 | 功能 |
