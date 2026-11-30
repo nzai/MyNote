@@ -258,15 +258,38 @@ func measureRichEditLineHeightPx(
 	return secondY - firstY, nil
 }
 
+type editorLineHeightKey struct {
+	face      string
+	pointSize int
+	dpi       int
+}
+
+var (
+	editorLineHeightCacheMu sync.Mutex
+	editorLineHeightCache   = make(map[editorLineHeightKey]int)
+)
+
 // editorLineHeightPx returns the height every editor line should use: the
 // taller of the configured face metrics and the height RichEdit gives CJK
-// text.
+// text. Results are cached per face/size/DPI because measuring creates a probe
+// control.
 func editorLineHeightPx(
 	settings config.EditorConfig,
 	font win.HFONT,
 	dpi int,
 	parent win.HWND,
 ) int {
+	key := editorLineHeightKey{
+		face:      settings.FontFamily,
+		pointSize: settings.FontPointSize,
+		dpi:       dpi,
+	}
+	editorLineHeightCacheMu.Lock()
+	cached, ok := editorLineHeightCache[key]
+	editorLineHeightCacheMu.Unlock()
+	if ok {
+		return cached
+	}
 	height := 0
 	if faceHeight, err := measureSingleLineHeightPx(font, dpi); err == nil {
 		height = faceHeight
@@ -278,29 +301,25 @@ func editorLineHeightPx(
 	if height <= 0 {
 		height = (settings.FontPointSize*dpi + 36) / 72
 	}
+	editorLineHeightCacheMu.Lock()
+	editorLineHeightCache[key] = height
+	editorLineHeightCacheMu.Unlock()
 	return height
 }
 
-// ensureEditorDefaultFormat re-applies the configured character and paragraph
-// formats when the document no longer matches them. RichEdit cannot keep a
-// paragraph format on an empty document, so the first typed paragraph would
-// otherwise stay on the default single spacing.
-func (d *Document) ensureEditorDefaultFormat() {
-	if d.edit == 0 || d.editorLineHeightPx <= 0 {
-		return
-	}
-	dpi := dpiFor(d.native.hwnd)
-	if editorDocumentFormatMatches(d.edit, d.editorSettings, d.editorLineHeightPx, dpi) {
-		return
-	}
-	d.syncEditorLineHeight()
+// syncEditorLineHeight makes sure the editor uses the configured document
+// defaults: it measures the CJK layout height of the configured font (cached
+// per face/size/DPI) and re-applies the character and paragraph formats only
+// when the current paragraph does not already match them.
+func (d *Document) syncEditorLineHeight() {
+	d.applyEditorDocumentFormats(false)
 }
 
-// syncEditorLineHeight re-measures the editor line height now that the window
-// is visible and re-applies the document formats with it. Measuring while the
-// window is hidden can fall back to the face metrics, which would leave lines
-// shorter than the CJK layout height.
-func (d *Document) syncEditorLineHeight() {
+// applyEditorDocumentFormats measures the layout height and applies the
+// configured character and paragraph formats. With force set, matching
+// documents are reformatted anyway, which is needed right after WM_SETTEXT
+// replaced the control defaults.
+func (d *Document) applyEditorDocumentFormats(force bool) {
 	if d.edit == 0 || d.editorFont == 0 {
 		return
 	}
@@ -311,7 +330,18 @@ func (d *Document) syncEditorLineHeight() {
 	); err == nil && measured > 0 {
 		d.editorLineHeightPx = measured
 	}
+	if d.editorLineHeightPx <= 0 {
+		return
+	}
 	dpi := dpiFor(d.native.hwnd)
+	if !force && editorDocumentFormatMatches(
+		d.edit,
+		d.editorSettings,
+		d.editorLineHeightPx,
+		dpi,
+	) {
+		return
+	}
 	_ = configureRichEdit(d.edit, d.editorSettings, d.editorLineHeightPx, dpi)
 }
 

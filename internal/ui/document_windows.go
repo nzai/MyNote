@@ -269,11 +269,6 @@ func NewDocument(options DocumentOptions) (*Document, error) {
 	documentRegistry.Lock()
 	documentRegistry.documents[hwnd] = doc
 	documentRegistry.Unlock()
-	if options.Snapshot.Kind == core.KindText {
-		// The editor window is fully created now; measure its CJK layout height
-		// and re-apply the document formats with it.
-		doc.syncEditorLineHeight()
-	}
 	return doc, nil
 }
 
@@ -392,23 +387,9 @@ func (d *Document) createEditor() error {
 	if err := edit.SetWindowText(normalizeEditorText(d.snapshot.Text)); err != nil {
 		return fmt.Errorf("set document editor text: %w", err)
 	}
-	// WM_SETTEXT restores the control defaults, so re-apply the configured
-	// character format and exact line spacing to the loaded text.
-	if measured, err := measureRichEditLineHeightPx(
-		d.editorSettings,
-		d.editorFont,
-		d.native.hwnd,
-	); err == nil && measured > d.editorLineHeightPx {
-		d.editorLineHeightPx = measured
-	}
-	if err := configureRichEdit(
-		edit,
-		d.editorSettings,
-		d.editorLineHeightPx,
-		dpiFor(d.native.hwnd),
-	); err != nil {
-		return err
-	}
+	// WM_SETTEXT replaces the control defaults, so re-apply the configured
+	// document formats to the loaded text even if they already look applied.
+	d.applyEditorDocumentFormats(true)
 
 	d.layoutEditor()
 	d.updateScrollbars()
@@ -992,7 +973,7 @@ func (d *Document) handleCommand(wParam win.WPARAM) {
 	d.saveState.SetText(text)
 	d.lineStarts, d.editorTextLength = editorTextLayout(text)
 	d.contentTitle = documentContentTitle(core.KindText, text, 0, 0)
-	d.ensureEditorDefaultFormat()
+	d.syncEditorLineHeight()
 	d.layoutEditor()
 	d.updateScrollbars()
 	d.refreshTitle()
