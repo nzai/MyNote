@@ -113,7 +113,6 @@ type Document struct {
 	fonts                  documentFonts
 	editorFont             win.HFONT
 	editorLineHeightPx     int
-	typingFormatStale      bool
 	editorSettings         config.EditorConfig
 	editorSettingsBaseline config.EditorConfig
 	autoStart              bool
@@ -270,6 +269,11 @@ func NewDocument(options DocumentOptions) (*Document, error) {
 	documentRegistry.Lock()
 	documentRegistry.documents[hwnd] = doc
 	documentRegistry.Unlock()
+	if options.Snapshot.Kind == core.KindText {
+		// The editor window is fully created now; measure its CJK layout height
+		// and re-apply the document formats with it.
+		doc.syncEditorLineHeight()
+	}
 	return doc, nil
 }
 
@@ -382,9 +386,6 @@ func (d *Document) createEditor() error {
 	if err := d.applyEditorSettings(d.editorSettings); err != nil {
 		return err
 	}
-	if err := d.installEditorTypingFormatHook(); err != nil {
-		return err
-	}
 	if err := d.installLineNumberRepaintHook(); err != nil {
 		return err
 	}
@@ -460,6 +461,11 @@ func (d *Document) handleNativeMessage(
 		return 1, true
 	case co.WM_PAINT:
 		return d.handlePaint()
+	case co.WM_SHOWWINDOW:
+		if wParam != 0 {
+			d.syncEditorLineHeight()
+		}
+		return 0, false
 	case co.WM_SIZE:
 		d.layoutEditor()
 		d.updateScrollbars()
@@ -986,6 +992,7 @@ func (d *Document) handleCommand(wParam win.WPARAM) {
 	d.saveState.SetText(text)
 	d.lineStarts, d.editorTextLength = editorTextLayout(text)
 	d.contentTitle = documentContentTitle(core.KindText, text, 0, 0)
+	d.ensureEditorDefaultFormat()
 	d.layoutEditor()
 	d.updateScrollbars()
 	d.refreshTitle()
@@ -1387,7 +1394,13 @@ func (d *Document) refreshTitle() {
 }
 
 func (d *Document) title() string {
-	title := d.contentTitle
+	title := ""
+	if path := d.saveState.Path(); path != "" {
+		title = filepath.Base(path)
+	}
+	if title == "" {
+		title = d.contentTitle
+	}
 	if title == "" {
 		title = documentContentTitle(
 			d.snapshot.Kind,

@@ -34,11 +34,9 @@ func (d *Document) applyEditorSettings(settings config.EditorConfig) error {
 	oldFont := d.editorFont
 	lineHeightPx := editorLineHeightPx(settings, nextFont, dpi, d.native.hwnd)
 	_, _ = d.edit.SendMessage(co.WM_SETREDRAW, 0, 0)
-	if _, err := d.edit.SendMessage(co.WM_SETFONT, win.WPARAM(nextFont), 1); err != nil {
-		_ = nextFont.DeleteObject()
-		_, _ = d.edit.SendMessage(co.WM_SETREDRAW, 1, 0)
-		return fmt.Errorf("apply editor font handle: %w", err)
-	}
+	// SendMessage can surface a stale ERROR_ACCESS_DENIED, so the font handle
+	// message is sent without checking its result.
+	_, _ = d.edit.SendMessage(co.WM_SETFONT, win.WPARAM(nextFont), 1)
 	if err := configureRichEdit(d.edit, settings, lineHeightPx, dpi); err != nil {
 		if oldFont != 0 {
 			_, _ = d.edit.SendMessage(co.WM_SETFONT, win.WPARAM(oldFont), 1)

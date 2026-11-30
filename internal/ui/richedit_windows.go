@@ -19,9 +19,12 @@ const (
 
 	emSetCharFormat co.WM = co.WM_USER + 68
 	emSetParaFormat co.WM = co.WM_USER + 71
+	emGetParaFormat co.WM = co.WM_USER + 61
 	emSetEventMask  co.WM = co.WM_USER + 69
 	emSetOptions    co.WM = co.WM_USER + 77
 	emSetLimitText  co.WM = 0x00c5
+	emExGetSel      co.WM = co.WM_USER + 52
+	emExSetSel      co.WM = co.WM_USER + 55
 
 	// editorTextLimit lifts the RichEdit default of 32,767 characters. A larger
 	// clip would otherwise leave the control unable to accept further input.
@@ -82,6 +85,11 @@ type richEditCharFormat struct {
 	BAnimation    uint8
 	BRevAuthor    uint8
 	BReserved1    uint8
+}
+
+type richEditCharRange struct {
+	cpMin int32
+	cpMax int32
 }
 
 type richEditParaFormat struct {
@@ -211,19 +219,17 @@ func measureRichEditLineHeightPx(
 		_ = probe.DestroyWindow()
 	}()
 	if font != 0 {
-		if _, err := probe.SendMessage(co.WM_SETFONT, win.WPARAM(font), 1); err != nil {
-			return 0, fmt.Errorf("measure editor line height: %w", err)
-		}
+		// SendMessage can report a stale ERROR_ACCESS_DENIED; the probe control
+		// still receives the message, so failures are ignored here.
+		_, _ = probe.SendMessage(co.WM_SETFONT, win.WPARAM(font), 1)
 	}
 	charFormat := richEditCharacterFormat(settings)
 	for _, mask := range []uintptr{scfAll, scfDefault} {
-		if _, err := probe.SendMessage(
+		_, _ = probe.SendMessage(
 			emSetCharFormat,
 			win.WPARAM(mask),
 			win.LPARAM(uintptr(unsafe.Pointer(&charFormat))),
-		); err != nil {
-			return 0, fmt.Errorf("measure editor line height: %w", err)
-		}
+		)
 	}
 	if err := probe.SetWindowText("国\r\n国"); err != nil {
 		return 0, fmt.Errorf("measure editor line height: %w", err)
@@ -273,6 +279,59 @@ func editorLineHeightPx(
 		height = (settings.FontPointSize*dpi + 36) / 72
 	}
 	return height
+}
+
+// ensureEditorDefaultFormat re-applies the configured character and paragraph
+// formats when the document no longer matches them. RichEdit cannot keep a
+// paragraph format on an empty document, so the first typed paragraph would
+// otherwise stay on the default single spacing.
+func (d *Document) ensureEditorDefaultFormat() {
+	if d.edit == 0 || d.editorLineHeightPx <= 0 {
+		return
+	}
+	dpi := dpiFor(d.native.hwnd)
+	if editorDocumentFormatMatches(d.edit, d.editorSettings, d.editorLineHeightPx, dpi) {
+		return
+	}
+	d.syncEditorLineHeight()
+}
+
+// syncEditorLineHeight re-measures the editor line height now that the window
+// is visible and re-applies the document formats with it. Measuring while the
+// window is hidden can fall back to the face metrics, which would leave lines
+// shorter than the CJK layout height.
+func (d *Document) syncEditorLineHeight() {
+	if d.edit == 0 || d.editorFont == 0 {
+		return
+	}
+	if measured, err := measureRichEditLineHeightPx(
+		d.editorSettings,
+		d.editorFont,
+		d.native.hwnd,
+	); err == nil && measured > 0 {
+		d.editorLineHeightPx = measured
+	}
+	dpi := dpiFor(d.native.hwnd)
+	_ = configureRichEdit(d.edit, d.editorSettings, d.editorLineHeightPx, dpi)
+}
+
+func editorDocumentFormatMatches(
+	hwnd win.HWND,
+	settings config.EditorConfig,
+	lineHeightPx int,
+	dpi int,
+) bool {
+	var current richEditParaFormat
+	current.CbSize = uint32(richEditParaFormatSize())
+	current.DwMask = pfmLineSpacing
+	_, _ = hwnd.SendMessage(
+		emGetParaFormat,
+		win.WPARAM(scfSelection),
+		win.LPARAM(uintptr(unsafe.Pointer(&current))),
+	)
+	expected := richEditParagraphFormat(settings.LineSpacing, lineHeightPx, dpi)
+	return current.BLineSpacingRule == expected.BLineSpacingRule &&
+		current.DyLineSpacing == expected.DyLineSpacing
 }
 
 func richEditCharFormatSize() uintptr {
@@ -332,29 +391,56 @@ func configureRichEdit(
 	}
 
 	charFormat := richEditCharacterFormat(settings)
-	for _, mask := range []uintptr{scfAll, scfDefault} {
-		if _, err := hwnd.SendMessage(
-			emSetCharFormat,
-			win.WPARAM(mask),
-			win.LPARAM(uintptr(unsafe.Pointer(&charFormat))),
-		); err != nil {
-			return fmt.Errorf("apply RichEdit font: %w", err)
-		}
-	}
-
 	paraFormat := richEditParagraphFormat(
 		settings.LineSpacing,
 		lineHeightPx,
 		dpi,
 	)
-	for _, mask := range []uintptr{scfAll, scfDefault} {
-		if _, err := hwnd.SendMessage(
-			emSetParaFormat,
-			win.WPARAM(mask),
-			win.LPARAM(uintptr(unsafe.Pointer(&paraFormat))),
-		); err != nil {
-			return fmt.Errorf("apply RichEdit line spacing: %w", err)
-		}
+	// Apply both formats through a selection that covers the whole document,
+	// including its final paragraph mark. Formats set on that selection become
+	// the defaults new text and paragraphs inherit, so the editor does not need
+	// to repair every keystroke.
+	var previous richEditCharRange
+	_, _ = hwnd.SendMessage(
+		emExGetSel,
+		0,
+		win.LPARAM(uintptr(unsafe.Pointer(&previous))),
+	)
+	defer func() {
+		_, _ = hwnd.SendMessage(
+			emExSetSel,
+			0,
+			win.LPARAM(uintptr(unsafe.Pointer(&previous))),
+		)
+	}()
+	// These editor messages do not report failures through GetLastError, and
+	// SendMessage surfaces a stale ERROR_ACCESS_DENIED for them, so their
+	// results are not inspected.
+	_, _ = hwnd.SendMessage(
+		co.EM_SETSEL,
+		0,
+		win.LPARAM(^uintptr(0)),
+	)
+	var selected richEditCharRange
+	_, _ = hwnd.SendMessage(
+		emExGetSel,
+		0,
+		win.LPARAM(uintptr(unsafe.Pointer(&selected))),
+	)
+	if selected.cpMin == selected.cpMax {
+		// An empty document still has a final paragraph mark; selecting it lets
+		// the paragraph format reach the first paragraph the user types into.
+		_, _ = hwnd.SendMessage(co.EM_SETSEL, 0, win.LPARAM(1))
 	}
+	_, _ = hwnd.SendMessage(
+		emSetCharFormat,
+		win.WPARAM(scfSelection),
+		win.LPARAM(uintptr(unsafe.Pointer(&charFormat))),
+	)
+	_, _ = hwnd.SendMessage(
+		emSetParaFormat,
+		win.WPARAM(scfSelection),
+		win.LPARAM(uintptr(unsafe.Pointer(&paraFormat))),
+	)
 	return nil
 }
