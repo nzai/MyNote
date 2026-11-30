@@ -36,34 +36,39 @@ func TestRichEditCharacterFormatMapsEditorSettings(t *testing.T) {
 	}
 }
 
-func TestRichEditParagraphFormatUsesMultipleLineSpacing(t *testing.T) {
+func TestRichEditParagraphFormatUsesExactLineSpacing(t *testing.T) {
 	tests := []struct {
 		percent int
-		value   int32
+		height  int
+		dpi     int
+		twips   int32
 	}{
-		{percent: 100, value: 20},
-		{percent: 125, value: 25},
-		{percent: 150, value: 30},
-		{percent: 200, value: 40},
+		{percent: 100, height: 20, dpi: 96, twips: 300},
+		{percent: 125, height: 20, dpi: 96, twips: 375},
+		{percent: 150, height: 20, dpi: 96, twips: 450},
+		{percent: 200, height: 20, dpi: 96, twips: 600},
+		{percent: 100, height: 30, dpi: 144, twips: 300},
 	}
 	for _, test := range tests {
-		t.Run(strconv.Itoa(test.percent), func(t *testing.T) {
-			format := richEditParagraphFormat(test.percent)
+		name := strconv.Itoa(test.percent) + "pct-" + strconv.Itoa(test.dpi) + "dpi"
+		t.Run(name, func(t *testing.T) {
+			format := richEditParagraphFormat(test.percent, test.height, test.dpi)
 			if format.CbSize != uint32(unsafe.Sizeof(format)) {
 				t.Fatalf("cbSize = %d, want %d", format.CbSize, unsafe.Sizeof(format))
 			}
 			if format.DwMask != pfmLineSpacing {
 				t.Fatalf("mask = %#x, want %#x", format.DwMask, pfmLineSpacing)
 			}
-			if format.BLineSpacingRule != 5 {
-				t.Fatalf("line spacing rule = %d, want 5", format.BLineSpacingRule)
-			}
-			if format.DyLineSpacing != test.value {
+			if format.BLineSpacingRule != lineSpacingExact {
 				t.Fatalf(
-					"line spacing value for %d%% = %d, want %d",
-					test.percent,
-					format.DyLineSpacing,
-					test.value,
+					"line spacing rule = %d, want %d",
+					format.BLineSpacingRule, lineSpacingExact,
+				)
+			}
+			if format.DyLineSpacing != test.twips {
+				t.Fatalf(
+					"line spacing value for %d%% at %d dpi = %d twips, want %d",
+					test.percent, test.dpi, format.DyLineSpacing, test.twips,
 				)
 			}
 		})

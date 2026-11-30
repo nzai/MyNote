@@ -43,7 +43,11 @@ const (
 
 	pfmLineSpacing uint32 = 0x00000100
 
-	lineSpacingMultiple = 5
+	// lineSpacingExact makes every line the same height. The multiple rule
+	// scales each line by its own content metrics, so a line of ASCII digits
+	// ends up shorter than a line with CJK characters, and an empty paragraph
+	// shorter than one holding a space.
+	lineSpacingExact = 3
 
 	enmChange = 0x00000001
 	enmScroll = 0x00000008
@@ -131,14 +135,144 @@ func richEditCharacterFormat(settings config.EditorConfig) richEditCharFormat {
 	return format
 }
 
-func richEditParagraphFormat(lineSpacing int) richEditParaFormat {
+// richEditParagraphFormat requests an exact line height: the configured font's
+// single-line height scaled by the line-spacing percentage, expressed in twips.
+func richEditParagraphFormat(lineSpacing, singleLineHeightPx, dpi int) richEditParaFormat {
+	heightPx := (singleLineHeightPx*lineSpacing + 50) / 100
+	if heightPx < 1 {
+		heightPx = 1
+	}
+	twips := (heightPx*1440 + dpi/2) / dpi
 	format := richEditParaFormat{
 		CbSize:           uint32(richEditParaFormatSize()),
 		DwMask:           pfmLineSpacing,
-		BLineSpacingRule: lineSpacingMultiple,
-		DyLineSpacing:    int32(lineSpacing / 5),
+		BLineSpacingRule: lineSpacingExact,
+		DyLineSpacing:    int32(twips),
 	}
 	return format
+}
+
+// measureSingleLineHeightPx reports the line height of the configured editor
+// font so exact line spacing matches what the font itself needs.
+func measureSingleLineHeightPx(font win.HFONT, dpi int) (int, error) {
+	if font == 0 {
+		return 0, errors.New("measure editor font: font is nil")
+	}
+	dc, err := win.HWND(0).GetDC()
+	if err != nil {
+		return 0, fmt.Errorf("measure editor font: %w", err)
+	}
+	defer func() {
+		_ = win.HWND(0).ReleaseDC(dc)
+	}()
+	if _, err := dc.SelectObjectFont(font); err != nil {
+		return 0, fmt.Errorf("measure editor font: %w", err)
+	}
+	metrics, err := dc.GetTextMetrics()
+	if err != nil {
+		return 0, fmt.Errorf("measure editor font: %w", err)
+	}
+	height := int(metrics.Height + metrics.ExternalLeading)
+	if height <= 0 {
+		return 0, fmt.Errorf("measure editor font: height %d at %d dpi", height, dpi)
+	}
+	return height, nil
+}
+
+// measureRichEditLineHeightPx reports the line height RichEdit uses for CJK
+// text with the configured font. RichEdit lays CJK runs out with a taller
+// fallback face than the configured one, so a line of ASCII digits ends up
+// shorter than a line with Chinese text. Exact line spacing has to use this
+// height so every line shares one height.
+func measureRichEditLineHeightPx(
+	settings config.EditorConfig,
+	font win.HFONT,
+	parent win.HWND,
+) (int, error) {
+	if err := ensureRichEditLibrary(); err != nil {
+		return 0, err
+	}
+	probe, err := win.CreateWindowEx(
+		0,
+		win.ClassNameStr(richEditClassName),
+		"",
+		co.WS_CHILD|co.WS(co.ES_MULTILINE),
+		win.POINT{},
+		win.SIZE{Cx: 200, Cy: 100},
+		parent,
+		win.HMENU(0),
+		win.HINSTANCE(0),
+		win.LPARAM(0),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("measure editor line height: %w", err)
+	}
+	defer func() {
+		_ = probe.DestroyWindow()
+	}()
+	if font != 0 {
+		if _, err := probe.SendMessage(co.WM_SETFONT, win.WPARAM(font), 1); err != nil {
+			return 0, fmt.Errorf("measure editor line height: %w", err)
+		}
+	}
+	charFormat := richEditCharacterFormat(settings)
+	for _, mask := range []uintptr{scfAll, scfDefault} {
+		if _, err := probe.SendMessage(
+			emSetCharFormat,
+			win.WPARAM(mask),
+			win.LPARAM(uintptr(unsafe.Pointer(&charFormat))),
+		); err != nil {
+			return 0, fmt.Errorf("measure editor line height: %w", err)
+		}
+	}
+	if err := probe.SetWindowText("国\r\n国"); err != nil {
+		return 0, fmt.Errorf("measure editor line height: %w", err)
+	}
+	secondLine, err := probe.SendMessage(co.EM_LINEINDEX, 1, 0)
+	if err != nil {
+		return 0, fmt.Errorf("measure editor line height: %w", err)
+	}
+	first, err := probe.SendMessage(co.EM_POSFROMCHAR, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("measure editor line height: %w", err)
+	}
+	second, err := probe.SendMessage(
+		co.EM_POSFROMCHAR,
+		win.WPARAM(secondLine),
+		0,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("measure editor line height: %w", err)
+	}
+	_, firstY := decodeMousePosition(uintptr(first))
+	_, secondY := decodeMousePosition(uintptr(second))
+	if secondY <= firstY {
+		return 0, errors.New("measure editor line height: probe text has no layout")
+	}
+	return secondY - firstY, nil
+}
+
+// editorLineHeightPx returns the height every editor line should use: the
+// taller of the configured face metrics and the height RichEdit gives CJK
+// text.
+func editorLineHeightPx(
+	settings config.EditorConfig,
+	font win.HFONT,
+	dpi int,
+	parent win.HWND,
+) int {
+	height := 0
+	if faceHeight, err := measureSingleLineHeightPx(font, dpi); err == nil {
+		height = faceHeight
+	}
+	if richEditHeight, err := measureRichEditLineHeightPx(settings, font, parent); err == nil &&
+		richEditHeight > height {
+		height = richEditHeight
+	}
+	if height <= 0 {
+		height = (settings.FontPointSize*dpi + 36) / 72
+	}
+	return height
 }
 
 func richEditCharFormatSize() uintptr {
@@ -169,7 +303,12 @@ func raiseEditorTextLimit(hwnd win.HWND) error {
 	return nil
 }
 
-func configureRichEdit(hwnd win.HWND, settings config.EditorConfig) error {
+func configureRichEdit(
+	hwnd win.HWND,
+	settings config.EditorConfig,
+	lineHeightPx int,
+	dpi int,
+) error {
 	if hwnd == 0 {
 		return errors.New("configure RichEdit: window is nil")
 	}
@@ -203,7 +342,11 @@ func configureRichEdit(hwnd win.HWND, settings config.EditorConfig) error {
 		}
 	}
 
-	paraFormat := richEditParagraphFormat(settings.LineSpacing)
+	paraFormat := richEditParagraphFormat(
+		settings.LineSpacing,
+		lineHeightPx,
+		dpi,
+	)
 	for _, mask := range []uintptr{scfAll, scfDefault} {
 		if _, err := hwnd.SendMessage(
 			emSetParaFormat,

@@ -32,16 +32,22 @@ func (d *Document) applyEditorSettings(settings config.EditorConfig) error {
 	}
 
 	oldFont := d.editorFont
+	lineHeightPx := editorLineHeightPx(settings, nextFont, dpi, d.native.hwnd)
 	_, _ = d.edit.SendMessage(co.WM_SETREDRAW, 0, 0)
 	if _, err := d.edit.SendMessage(co.WM_SETFONT, win.WPARAM(nextFont), 1); err != nil {
 		_ = nextFont.DeleteObject()
 		_, _ = d.edit.SendMessage(co.WM_SETREDRAW, 1, 0)
 		return fmt.Errorf("apply editor font handle: %w", err)
 	}
-	if err := configureRichEdit(d.edit, settings); err != nil {
+	if err := configureRichEdit(d.edit, settings, lineHeightPx, dpi); err != nil {
 		if oldFont != 0 {
 			_, _ = d.edit.SendMessage(co.WM_SETFONT, win.WPARAM(oldFont), 1)
-			_ = configureRichEdit(d.edit, d.editorSettings)
+			_ = configureRichEdit(
+				d.edit,
+				d.editorSettings,
+				d.editorLineHeightPx,
+				dpi,
+			)
 		}
 		_ = nextFont.DeleteObject()
 		_, _ = d.edit.SendMessage(co.WM_SETREDRAW, 1, 0)
@@ -49,6 +55,7 @@ func (d *Document) applyEditorSettings(settings config.EditorConfig) error {
 	}
 
 	d.editorFont = nextFont
+	d.editorLineHeightPx = lineHeightPx
 	previousSettings := d.editorSettings
 	d.editorSettings = settings
 	if err := d.applyEditorGeometry(); err != nil {

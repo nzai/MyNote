@@ -112,6 +112,8 @@ type Document struct {
 	edit                   win.HWND
 	fonts                  documentFonts
 	editorFont             win.HFONT
+	editorLineHeightPx     int
+	typingFormatStale      bool
 	editorSettings         config.EditorConfig
 	editorSettingsBaseline config.EditorConfig
 	autoStart              bool
@@ -380,11 +382,31 @@ func (d *Document) createEditor() error {
 	if err := d.applyEditorSettings(d.editorSettings); err != nil {
 		return err
 	}
+	if err := d.installEditorTypingFormatHook(); err != nil {
+		return err
+	}
 	if err := d.installLineNumberRepaintHook(); err != nil {
 		return err
 	}
 	if err := edit.SetWindowText(normalizeEditorText(d.snapshot.Text)); err != nil {
 		return fmt.Errorf("set document editor text: %w", err)
+	}
+	// WM_SETTEXT restores the control defaults, so re-apply the configured
+	// character format and exact line spacing to the loaded text.
+	if measured, err := measureRichEditLineHeightPx(
+		d.editorSettings,
+		d.editorFont,
+		d.native.hwnd,
+	); err == nil && measured > d.editorLineHeightPx {
+		d.editorLineHeightPx = measured
+	}
+	if err := configureRichEdit(
+		edit,
+		d.editorSettings,
+		d.editorLineHeightPx,
+		dpiFor(d.native.hwnd),
+	); err != nil {
+		return err
 	}
 
 	d.layoutEditor()
