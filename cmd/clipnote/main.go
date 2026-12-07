@@ -34,7 +34,7 @@ const (
 	workerCloseTime    = 3 * time.Second
 )
 
-var version = "1.0.7-dev"
+var version = "1.0.8-dev"
 
 type cliOptions struct {
 	check       bool

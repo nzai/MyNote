@@ -113,6 +113,8 @@ type Document struct {
 	fonts                  documentFonts
 	editorFont             win.HFONT
 	editorLineHeightPx     int
+	refreshingEditorText   bool
+	mirroredText           string
 	editorSettings         config.EditorConfig
 	editorSettingsBaseline config.EditorConfig
 	autoStart              bool
@@ -958,22 +960,55 @@ func (d *Document) handleCommand(wParam win.WPARAM) {
 	if controlID != editControlID {
 		return
 	}
-	if notification == uint16(co.EN_VSCROLL) {
+	switch notification {
+	case uint16(co.EN_VSCROLL):
 		d.invalidateLineNumberGutter()
-		return
+	case uint16(co.EN_CHANGE):
+		d.refreshEditorText()
+		d.syncEditorLineHeight()
+	case uint16(co.EN_UPDATE):
+		d.refreshEditorText()
 	}
-	if notification != uint16(co.EN_CHANGE) {
-		return
+}
+
+// editorText returns the text currently shown in the editor, if the document
+// has one.
+func (d *Document) editorText() (string, bool) {
+	if d.snapshot.Kind != core.KindText || d.edit == 0 {
+		return "", false
 	}
 	text, err := d.edit.GetWindowText()
 	if err != nil {
 		d.logError("read edited document text", err)
+		return "", false
+	}
+	return text, true
+}
+
+// refreshEditorText mirrors the editor text into the save state, line layout
+// and title. RichEdit does not reliably send EN_CHANGE for every edit (it often
+// reports only EN_UPDATE), so saving and the surrounding UI refresh the text
+// explicitly instead of waiting for a particular notification.
+func (d *Document) refreshEditorText() {
+	if d.refreshingEditorText {
 		return
 	}
-	d.saveState.SetText(text)
+	d.refreshingEditorText = true
+	defer func() {
+		d.refreshingEditorText = false
+	}()
+	text, ok := d.editorText()
+	if !ok || text == d.mirroredText {
+		return
+	}
+	d.mirroredText = text
+	// The editor always holds CRLF line endings; only treat the document as
+	// edited when the content differs beyond that normalization.
+	if normalizeEditorText(text) != normalizeEditorText(d.saveState.Text()) {
+		d.saveState.SetText(text)
+	}
 	d.lineStarts, d.editorTextLength = editorTextLayout(text)
 	d.contentTitle = documentContentTitle(core.KindText, text, 0, 0)
-	d.syncEditorLineHeight()
 	d.layoutEditor()
 	d.updateScrollbars()
 	d.refreshTitle()
@@ -1085,6 +1120,12 @@ func (d *Document) saveDocument(saveAs bool) bool {
 			co.MB_OK|co.MB_ICONERROR,
 		)
 		return false
+	}
+	// RichEdit may not have delivered EN_CHANGE for the latest edits, so read
+	// the visible text before preparing the save.
+	if text, ok := d.editorText(); ok &&
+		normalizeEditorText(text) != normalizeEditorText(d.saveState.Text()) {
+		d.saveState.SetText(text)
 	}
 	job, err := d.save(d.native.hwnd, saveAs)
 	if err != nil {
